@@ -13,8 +13,8 @@ import (
 
 const stubPravo = `#!/bin/sh
 echo "$*" >> "$STUB_DIR/pravo.log"
-if [ "$1" = plan ] && [ "$2" = --help ]; then
-	[ -n "$STUB_NO_MARKDOWN" ] || echo "      --markdown   print the plan as Markdown"
+if [ "$2" = --help ]; then
+	[ -n "$STUB_NO_MARKDOWN" ] || echo "      --markdown   print the report as Markdown"
 	exit 0
 fi
 case "$*" in
@@ -139,7 +139,12 @@ func lacks(t *testing.T, what, text string, nots ...string) {
 	}
 }
 
-const planReport = "### pravo plan: 1 to add, 0 to change, 0 to destroy\n\n| Action | Resource | Type | Details |\n|---|---|---|---|\n| create | `a` | `t` |  |\n\nStored as `plan-0a1b2c3d`, removed on 2026-11-05 unless it is applied.\n"
+// planReport is a stored plan as pravo reports it: the id is in the small print under the
+// heading and in the command that ends the report.
+const planReport = "### pravo plan: 1 to add, 0 to change, 0 to destroy\n\n<sub>`plan-0a1b2c3d` kept until 2026-11-05 09:40 UTC</sub>\n\n```diff\n+ a  t  create\n```\n\nApply exactly these actions:\n\n```sh\npravo apply plan-0a1b2c3d\n```\n\n<!-- pravo-kinds: resources -->\n"
+
+// oldPlanReport is the report of a pravo from before the reports were redrawn.
+const oldPlanReport = "### pravo plan: 1 to add, 0 to change, 0 to destroy\n\n| Action | Resource | Type | Details |\n|---|---|---|---|\n| create | `a` | `t` |  |\n\nStored as `plan-0a1b2c3d`, removed on 2026-11-05 unless it is applied.\n"
 
 func TestPlanCommentsTheStoredPlan(t *testing.T) {
 	r := run(t, map[string]string{
@@ -153,7 +158,30 @@ func TestPlanCommentsTheStoredPlan(t *testing.T) {
 	has(t, "the outputs", r.outputs, "plan-id=plan-0a1b2c3d", "has-changes=true", "exit-code=0")
 	has(t, "the gh calls", r.gh, "pr comment 7 --body-file")
 	has(t, "the comment", r.sent, "<!-- pravo-action:plan:infra (env=prod, region=eu) -->", "### pravo plan: 1 to add")
-	has(t, "the summary", r.summary, "Stored as `plan-0a1b2c3d`")
+	has(t, "the summary", r.summary, "pravo apply plan-0a1b2c3d")
+	has(t, "the outputs", r.outputs, "change-kinds=resources")
+}
+
+// The report of an older pravo is read the same way: the id is wherever the report names it.
+func TestPlanOfAnOlderPravo(t *testing.T) {
+	r := run(t, map[string]string{"INPUT_COMMAND": "plan"}, map[string]string{"stdout.md": oldPlanReport})
+	if r.code != 0 {
+		t.Fatalf("exit %d:\n%s", r.code, r.out)
+	}
+	has(t, "the outputs", r.outputs, "plan-id=plan-0a1b2c3d", "has-changes=true")
+	has(t, "the comment", r.sent, "Stored as `plan-0a1b2c3d`")
+}
+
+// The comment ends with a link to the run that wrote it, where the log of the plan is. The
+// summary of the job is on the page of the run already, and has no link.
+func TestTheCommentLinksItsRun(t *testing.T) {
+	r := run(t, map[string]string{"INPUT_COMMAND": "plan", "GITHUB_RUN_ID": "9001", "GITHUB_RUN_NUMBER": "42", "GITHUB_WORKFLOW": "Plan", "GITHUB_SERVER_URL": "https://github.com"},
+		map[string]string{"stdout.md": planReport})
+	if r.code != 0 {
+		t.Fatalf("exit %d:\n%s", r.code, r.out)
+	}
+	has(t, "the comment", r.sent, `<sub><a href="https://github.com/o/r/actions/runs/9001">Run 42 of Plan</a></sub>`)
+	lacks(t, "the summary", r.summary, "actions/runs")
 }
 
 func TestPlanWithoutStoreDropsTheTTL(t *testing.T) {
@@ -228,19 +256,58 @@ func TestAnOldPravoIsRefusedWithAReason(t *testing.T) {
 	has(t, "the log", r.out, "has no --markdown")
 }
 
+// applyReport is what "pravo apply ID --markdown" prints for an apply that stopped.
+const applyReport = "### pravo apply: stopped after 1 of 3 changes\n\n> [!CAUTION]\n> **The environment is partly applied.**\n\n```diff\n- b  t  create  failed\n+ a  t  create  applied\n# c  t  create  not started\n```\n"
+
+// The summary of an apply is the report of pravo: what was applied, and for an apply that
+// stopped what failed and what did not start. The lines of the apply stay in the log.
+func TestApplySummaryIsTheReportOfPravo(t *testing.T) {
+	r := run(t, map[string]string{"INPUT_COMMAND": "apply", "INPUT_PLAN_ID": "plan-0a1b2c3d"},
+		map[string]string{"stdout.md": "### pravo apply: 1 added\n\n```diff\n+ a  t  created\n```\n"})
+	if r.code != 0 {
+		t.Fatalf("exit %d:\n%s", r.code, r.out)
+	}
+	has(t, "the pravo calls", r.pravo, "-C . apply plan-0a1b2c3d --markdown")
+	has(t, "the summary", r.summary, "### pravo apply: 1 added", "+ a  t  created")
+	lacks(t, "the summary", r.summary, "stderr of pravo", "Applied `plan-0a1b2c3d`.")
+	has(t, "the log", r.out, "stderr of pravo")
+	lacks(t, "the log", r.out, "### pravo apply")
+
+	r = run(t, map[string]string{"INPUT_COMMAND": "apply", "INPUT_PLAN_ID": "plan-0a1b2c3d", "STUB_RC": "1", "INPUT_ARGS": "--only a,b"}, map[string]string{"stdout.md": applyReport})
+	if r.code != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", r.code, r.out)
+	}
+	has(t, "the pravo calls", r.pravo, "-C . apply plan-0a1b2c3d --markdown --only a,b")
+	has(t, "the summary", r.summary, "stopped after 1 of 3 changes", "- b  t  create  failed")
+	has(t, "the log", r.out, "::error::`pravo apply plan-0a1b2c3d` exited 1.")
+	has(t, "the outputs", r.outputs, "exit-code=1")
+}
+
+// An apply that ends before it begins prints no report, and neither does a pravo from
+// before it had one: a sentence says what the exit code means.
 func TestApplyNamesWhatWentWrong(t *testing.T) {
 	r := run(t, map[string]string{"INPUT_COMMAND": "apply", "INPUT_PLAN_ID": "plan-0a1b2c3d"}, nil)
 	if r.code != 0 {
 		t.Fatalf("exit %d:\n%s", r.code, r.out)
 	}
-	has(t, "the pravo calls", r.pravo, "-C . apply plan-0a1b2c3d")
+	has(t, "the pravo calls", r.pravo, "-C . apply plan-0a1b2c3d --markdown")
 	has(t, "the summary", r.summary, "Applied `plan-0a1b2c3d`.")
+
+	r = run(t, map[string]string{"INPUT_COMMAND": "apply", "INPUT_PLAN_ID": "plan-0a1b2c3d", "STUB_NO_MARKDOWN": "1"}, nil)
+	if r.code != 0 {
+		t.Fatalf("exit %d:\n%s", r.code, r.out)
+	}
+	has(t, "the pravo calls", r.pravo, "-C . apply plan-0a1b2c3d\n")
+	lacks(t, "the pravo calls", r.pravo, "plan-0a1b2c3d --markdown")
+	has(t, "the summary", r.summary, "Applied `plan-0a1b2c3d`.")
+	has(t, "the log", r.out, "stderr of pravo")
 
 	r = run(t, map[string]string{"INPUT_COMMAND": "apply", "INPUT_PLAN_ID": "plan-0a1b2c3d", "STUB_RC": "3"}, nil)
 	if r.code != 3 {
 		t.Fatalf("exit %d, want 3:\n%s", r.code, r.out)
 	}
 	has(t, "the log", r.out, "is stale")
+	has(t, "the summary", r.summary, "is stale")
 
 	// An environment that takes only a promoted release refuses with 5, as a policy does.
 	r = run(t, map[string]string{"INPUT_COMMAND": "apply", "INPUT_PLAN_ID": "plan-0a1b2c3d", "INPUT_TAGS": "env=prod", "STUB_RC": "5"}, nil)

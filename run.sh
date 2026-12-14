@@ -55,6 +55,13 @@ pr_number() {
 	fi
 }
 
+# run_line is the small print that ends a comment: a link to the run that wrote it, where
+# the log of the plan is.
+run_line() {
+	[ -n "${GITHUB_RUN_ID:-}" ] || return 0
+	printf '\n<sub><a href="%s/%s/actions/runs/%s">Run %s of %s</a></sub>\n' "${GITHUB_SERVER_URL:-https://github.com}" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "${GITHUB_RUN_NUMBER:-$GITHUB_RUN_ID}" "${GITHUB_WORKFLOW:-the workflow}"
+}
+
 # sticky_comment keeps one comment on the pull request up to date.
 sticky_comment() {
 	local pr marker body id
@@ -67,7 +74,7 @@ sticky_comment() {
 	marker="<!-- pravo-action:plan:$dir -->"
 	[ -n "$tagline" ] && marker="<!-- pravo-action:plan:$dir ($tagline) -->"
 	body=$work/comment.md
-	{ echo "$marker"; cat "$report"; } > "$body"
+	{ echo "$marker"; cat "$report"; run_line; } > "$body"
 	id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --paginate 2>/dev/null | jq -r --arg m "$marker" '.[] | select(.body | contains($m)) | .id' | head -n 1)
 	if [ -n "$id" ]; then
 		gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body" > /dev/null || warn "could not update the comment on #$pr"
@@ -142,19 +149,27 @@ plan)
 	;;
 apply)
 	[ -n "${INPUT_PLAN_ID:-}" ] || fail "apply needs plan-id"
-	pravo "${common[@]}" apply "$INPUT_PLAN_ID" ${extra[@]+"${extra[@]}"} 2>&1 | tee "$errlog"
-	rc=${PIPESTATUS[0]}
-	{
-		case $rc in
-		0) echo "Applied \`$INPUT_PLAN_ID\`." ;;
-		3) echo "\`$INPUT_PLAN_ID\` is stale: the state or the specification changed since it was made. Make the plan again." ;;
-		4) echo "\`$INPUT_PLAN_ID\` was rejected: a resource is locked or reserved by someone else." ;;
-		5) echo "A policy refused \`$INPUT_PLAN_ID\`, it is waiting for approvals, or its environment takes only a release that was promoted into it." ;;
-		*) echo "\`pravo apply $INPUT_PLAN_ID\` exited $rc." ;;
-		esac
-	} > "$report"
+	# A pravo that reports its apply prints what was applied and, for an apply that stopped,
+	# what failed and what did not start. The lines of the apply go to the log as they come.
+	if pravo apply --help 2>&1 | grep -q -- '--markdown'; then
+		pravo "${common[@]}" apply "$INPUT_PLAN_ID" --markdown ${extra[@]+"${extra[@]}"} 2>&1 > "$report" | tee "$errlog"
+		rc=${PIPESTATUS[0]}
+	else
+		pravo "${common[@]}" apply "$INPUT_PLAN_ID" ${extra[@]+"${extra[@]}"} 2>&1 | tee "$errlog"
+		rc=${PIPESTATUS[0]}
+	fi
+	case $rc in
+	0) said="Applied \`$INPUT_PLAN_ID\`." ;;
+	3) said="\`$INPUT_PLAN_ID\` is stale: the state or the specification changed since it was made. Make the plan again." ;;
+	4) said="\`$INPUT_PLAN_ID\` was rejected: a resource is locked or reserved by someone else." ;;
+	5) said="A policy refused \`$INPUT_PLAN_ID\`, it is waiting for approvals, or its environment takes only a release that was promoted into it." ;;
+	*) said="\`pravo apply $INPUT_PLAN_ID\` exited $rc." ;;
+	esac
+	# An apply that ended before it began, and an older pravo, have no report: a sentence
+	# stands in for it.
+	grep -q '^### ' "$report" || echo "$said" > "$report"
 	summary "$report"
-	[ $rc = 0 ] || echo "::error::$(cat "$report")"
+	[ $rc = 0 ] || echo "::error::$said"
 	finish "$rc"
 	;;
 drift)
